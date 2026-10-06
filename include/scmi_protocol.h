@@ -7,6 +7,7 @@
 
 #include <stdlib.h>
 #include <stdint.h>
+#include <pthread.h>
 #include "resource.h"
 #include "type.h"
 #include "vhost_user.h"
@@ -101,6 +102,12 @@ struct device_resource {
     struct device_map dev_map[MAX_DEVICE_NUM];
 };
 
+enum gvm_stop_state {
+    GVM_STOP_IDLE = 0,
+    GVM_STOP_SIGNALED,
+    GVM_STOP_DONE,
+};
+
 struct vhost_user_scmi {
     uint16_t vmid;
     struct vhost_user_dev dev;
@@ -129,6 +136,11 @@ struct vhost_user_scmi {
      * Defaults to 0 if not specified by the user.
      */
     uint32_t scmi_latency_us;
+    /* vmm client handle, NULL if not subscribed to GVM stop events */
+    void *vmm_handle;
+    pthread_mutex_t gvm_stop_mutex;
+    pthread_cond_t gvm_stop_cond;
+    enum gvm_stop_state gvm_stop_state;
 };
 
 struct scmi_msg_info {

@@ -35,6 +35,7 @@ link_directories(${CMAKE_INSTALL_LIBDIR})
 target_link_libraries (vhost-user-scmi c)
 target_link_libraries (vhost-user-scmi vhostuserlib)
 target_link_libraries (vhost-user-scmi pthread)
+target_link_libraries (vhost-user-scmi vmm_client)
 
 install(TARGETS "vhost-user-scmi" DESTINATION bin)
 

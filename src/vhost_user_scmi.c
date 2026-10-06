@@ -11,14 +11,19 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <fcntl.h>
+#include <time.h>
 
 #include "scmi_protocol.h"
 #include "worker.h"
 #include "access_control.h"
 #include "log.h"
+#include "vmm_clib.h"
 
 #define SCMI_VIRTIO_FEATURES    ((1UL << VIRTIO_F_VERSION_1)|(1UL << VHOST_USER_F_PROTOCOL_FEATURES))
 #define VIRTIO_SCMI_PROTOCOL_FEATURES    (1UL << VHOST_USER_PROTOCOL_F_REPLY_ACK)
+/* must stay below the vmm client ack timeout */
+#define GVM_STOP_ACK_TIMEOUT_SEC    3
+#define GVM_STOP_WAIT_TIMEOUT_SEC   5
 
 static int is_daemon = 1;
 SET_DECLARE(scmi_protolol_set, struct scmi_protocol_ops);
@@ -508,6 +513,38 @@ static int scmi_set_vring_state(struct vhost_user_dev *dev, uint32_t idx, uint32
     return ret;
 }
 
+/* Hold the vmm ack until main() has run vhost_user_deinit_device() */
+static int vmm_event_callback(uint32_t vmid, vmm_event_t event, void *priv_data)
+{
+    struct vhost_user_scmi *vscmi = (struct vhost_user_scmi *)priv_data;
+    struct timespec ts;
+
+    if (!vscmi || vmid != vscmi->vmid)
+        return 0;
+
+    if (!(event & (GVM_SHUTDOWN_LEVEL_0 | GVM_SHUTDOWN_LEVEL_1)))
+        return 0;
+
+    pr_info("GVM %u stop event 0x%x\n", vmid, event);
+
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += GVM_STOP_ACK_TIMEOUT_SEC;
+
+    pthread_mutex_lock(&vscmi->gvm_stop_mutex);
+    vscmi->gvm_stop_state = GVM_STOP_SIGNALED;
+    pthread_cond_broadcast(&vscmi->gvm_stop_cond);
+    while (vscmi->gvm_stop_state != GVM_STOP_DONE) {
+        if (pthread_cond_timedwait(&vscmi->gvm_stop_cond,
+                        &vscmi->gvm_stop_mutex, &ts) != 0) {
+            pr_err("[Error] timed out waiting for SCMI deinit\n");
+            break;
+        }
+    }
+    pthread_mutex_unlock(&vscmi->gvm_stop_mutex);
+
+    return 0;
+}
+
 // this is device specific, so provide these handler in each device.
 struct vhost_dev_ops dev_ops = {
     .set_features = scmi_set_features,
@@ -530,6 +567,7 @@ usage(void)
             "-l/--log    log=<file/stdio>,[path=<path/to/logfile>],level=<info/debug>\n"
             "-d/--device  <devicename,protocol/domainid/domainname,protocol/domainid/domainname,...>\n"
             "-c/--cpufreq  <cpufreq,protocol/domainid/domainname,protocol/domainid/domainname,...>\n"
+            "-v/--vmid   <vmid>  GVM vmid, wait for its stop event before SCMI deinit\n"
             "-L/--latency <us>  system-level latency overhead in microseconds for the\n"
             "                   GVM SCMI FE to PVM SCMI BE path; added to the device\n"
             "                   transition latency reported in PERF_DESCRIBE_LEVELS\n"
@@ -560,11 +598,12 @@ parse_args(struct vhost_user_scmi *vscmi, int argc, char **argv)
         {"log",     required_argument, 0,  'l' },
         {"latency", required_argument, 0,  'L' },
         {"test",    required_argument, 0,  't' },
+        {"vmid",    required_argument, 0,  'v' },
         {"help",    required_argument, 0,  'h' },
         {0,         0,                 0,  0 }
     };
 
-    while (((opt = getopt_long(argc, argv, "s:p:f:r:d:c:l:L:t:h",
+    while (((opt = getopt_long(argc, argv, "s:p:f:r:d:c:l:L:t:v:h",
                         long_options, NULL)) != -1) && (!ret)) {
         switch (opt) {
             case 's':
@@ -598,6 +637,9 @@ parse_args(struct vhost_user_scmi *vscmi, int argc, char **argv)
             case 't':
                 ret = parse_test_cmd(optarg);
                 break;
+            case 'v':
+                vscmi->vmid = (uint16_t)strtoul(optarg, NULL, 0);
+                break;
             case 'h':
             default:
                 usage();
@@ -608,16 +650,93 @@ parse_args(struct vhost_user_scmi *vscmi, int argc, char **argv)
     return ret;
 }
 
-int
-register_to_vmm_service(void)
+static int
+register_to_vmm_service(struct vhost_user_scmi *vscmi)
 {
-// only when qcrosvm is crash, there will be an event come!
+    vmm_subscribe_attr_t attr = { 0 };
+    void *handle = NULL;
+    uint32_t vmid = vscmi->vmid;
+    int ret;
 
-//TODO call vmm lib function to register.
-// add states for vhost user be, if was waiting, return success.
-// if is recvmsg, close the fd, deinit device, return success.
-// wait for status to change to done
+    ret = vmm_client_connect("vhost-user-scmi", VMM_SERVICE_SERVER, &handle);
+    if (ret != 0) {
+        pr_err("[Error] failed to connect to vmm service, ret=%d\n", ret);
+        return ret;
+    }
+
+    attr.event_cb_func = vmm_event_callback;
+    attr.event_mask = GVM_SHUTDOWN_LEVEL_0 | GVM_SHUTDOWN_LEVEL_1;
+    attr.level = LEVEL_0;
+    attr.priv_data = vscmi;
+    attr.sync = true;
+
+    ret = vmm_subscribe_event_notification(handle, 1, &vmid, &attr);
+    if (ret != 0) {
+        pr_err("[Error] failed to subscribe GVM stop events, ret=%d\n", ret);
+        vmm_client_disconnect(handle);
+        return ret;
+    }
+
+    __atomic_store_n(&vscmi->vmm_handle, handle, __ATOMIC_RELEASE);
+    pr_info("subscribed to GVM %u stop events\n", vmid);
     return 0;
+}
+
+/* subscribe off the main thread so the vhost-user socket is not delayed */
+static void *vmm_register_thread(void *arg)
+{
+    register_to_vmm_service((struct vhost_user_scmi *)arg);
+    return NULL;
+}
+
+static void start_vmm_register_thread(struct vhost_user_scmi *vscmi)
+{
+    pthread_t tid;
+
+    if (!vscmi->vmid)
+        return;
+
+    if (pthread_create(&tid, NULL, vmm_register_thread, vscmi) != 0) {
+        pr_err("[Error] failed to create vmm register thread\n");
+        return;
+    }
+    pthread_detach(tid);
+}
+
+/* Wait (bounded) for the GVM stop event before SCMI deinit */
+static void wait_for_gvm_stop(struct vhost_user_scmi *vscmi)
+{
+    struct timespec ts;
+
+    if (!__atomic_load_n(&vscmi->vmm_handle, __ATOMIC_ACQUIRE))
+        return;
+
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += GVM_STOP_WAIT_TIMEOUT_SEC;
+
+    pthread_mutex_lock(&vscmi->gvm_stop_mutex);
+    /* DONE is left over from the previous connection */
+    if (vscmi->gvm_stop_state == GVM_STOP_DONE)
+        vscmi->gvm_stop_state = GVM_STOP_IDLE;
+    while (vscmi->gvm_stop_state == GVM_STOP_IDLE) {
+        if (pthread_cond_timedwait(&vscmi->gvm_stop_cond,
+                        &vscmi->gvm_stop_mutex, &ts) != 0) {
+            pr_err("[Error] no GVM stop event, deinit anyway\n");
+            break;
+        }
+    }
+    pthread_mutex_unlock(&vscmi->gvm_stop_mutex);
+}
+
+static void mark_gvm_stop_done(struct vhost_user_scmi *vscmi)
+{
+    if (!__atomic_load_n(&vscmi->vmm_handle, __ATOMIC_ACQUIRE))
+        return;
+
+    pthread_mutex_lock(&vscmi->gvm_stop_mutex);
+    vscmi->gvm_stop_state = GVM_STOP_DONE;
+    pthread_cond_broadcast(&vscmi->gvm_stop_cond);
+    pthread_mutex_unlock(&vscmi->gvm_stop_mutex);
 }
 
 bool check_and_add(uint32_t *domain_list, uint32_t *num, uint32_t domain_id)
@@ -704,6 +823,9 @@ int main(int argc, char **argv)
     /* Initialize synchronization variables */
     pthread_mutex_init(&vscmi->vq_mutex, NULL);
     pthread_cond_init(&vscmi->vq_cond, NULL);
+    pthread_mutex_init(&vscmi->gvm_stop_mutex, NULL);
+    pthread_cond_init(&vscmi->gvm_stop_cond, NULL);
+    vscmi->gvm_stop_state = GVM_STOP_IDLE;
     vscmi->vq_in_use = 0;
     vscmi->vq_marked_for_deletion = 0;
     if (parse_args(vscmi, argc, argv) < 0)
@@ -730,7 +852,7 @@ int main(int argc, char **argv)
 
     vscmi->features = SCMI_VIRTIO_FEATURES;
     vscmi->protocol_features = VIRTIO_SCMI_PROTOCOL_FEATURES;
-    register_to_vmm_service();
+    start_vmm_register_thread(vscmi);
 
     if (start_cpufreq_wait_thread() < 0)
         goto err;
@@ -763,7 +885,9 @@ loop:
     }
     pthread_mutex_unlock(&vscmi->vq_mutex);
 
+    wait_for_gvm_stop(vscmi);
     vhost_user_deinit_device(&vscmi->dev);
+    mark_gvm_stop_done(vscmi);
 
     /* Reset the deletion flag for next connection */
     pthread_mutex_lock(&vscmi->vq_mutex);
